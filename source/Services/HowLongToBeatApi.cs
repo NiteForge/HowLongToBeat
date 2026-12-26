@@ -477,7 +477,10 @@ namespace HowLongToBeat.Services
         private Dictionary<string, string> CachedAuthHeaderParts = null;
         private string CachedAuthEndpoint = null;
         private DateTime CachedAuthTokenExpiry = DateTime.MinValue;
+        private DateTime AuthInitBackoffUntil = DateTime.MinValue;
+        private int ConsecutiveAuthInitFailures = 0;
         private readonly object AuthTokenSync = new object();
+        private readonly SemaphoreSlim _authTokenFetchLock = new SemaphoreSlim(1, 1);
 
         private CancellationTokenSource monitorCts;
         private Task monitorTask;
@@ -485,7 +488,7 @@ namespace HowLongToBeat.Services
         private bool _disposed = false;
         private const double DefaultHttpRateTokensPerSecond = 6d;
         private const int DefaultHttpRateBurstCapacity = 10;
-        private const string ModernChromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        private const string ModernChromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 
         #region Urls
@@ -554,7 +557,11 @@ namespace HowLongToBeat.Services
         {
             try
             {
-                var handler = new HttpClientHandler();
+                var handler = new HttpClientHandler
+                {
+                    AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                    UseCookies = false
+                };
                 var prop = handler.GetType().GetProperty("MaxConnectionsPerServer");
                 if (prop != null && prop.CanWrite)
                 {
@@ -1721,80 +1728,113 @@ namespace HowLongToBeat.Services
 
                 try { Common.LogDebug($"HLTB auth cache miss endpoint='{apiEndpoint}'"); } catch { }
 
-                List<HttpHeader> headers = new List<HttpHeader>
-                {
-                    new HttpHeader { Key = "Referer", Value = UrlBase }
-                };
-                string url = $"{UrlBase}{apiEndpoint}/init?t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-                string response = null;
+                await _authTokenFetchLock.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    using (var cts = new CancellationTokenSource(ScriptDownloadTimeoutMs))
-                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
-                    {
-                        await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
-                        using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
-                        {
-                            if (!resp.IsSuccessStatusCode)
-                            {
-                                try { Logger.Warn($"HLTB search: auth init HTTP {(int)resp.StatusCode} for endpoint='{apiEndpoint}' url={url}"); } catch { }
-                                return null;
-                            }
-
-                            response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        }
-                    }
-                }
-                catch (TaskCanceledException)
-                {
-                    try { Logger.Warn($"HLTB search: auth init timeout ({ScriptDownloadTimeoutMs}ms) for endpoint='{apiEndpoint}' url={url}"); } catch { }
-                    return null;
-                }
-                catch (Exception ex)
-                {
-                    Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                    return null;
-                }
-
-                if (string.IsNullOrWhiteSpace(response) || !response.TrimStart().StartsWith("{"))
-                {
-                    try { Logger.Warn($"HLTB search: auth init returned non-JSON for endpoint='{apiEndpoint}'"); } catch { }
-                    return null;
-                }
-
-                var data = Serialization.FromJson<Dictionary<string, string>>(response);
-                if (data != null && data.TryGetValue("token", out string token) && !string.IsNullOrWhiteSpace(token))
-                {
-                    data.TryGetValue("hpKey", out string hpKey);
-                    data.TryGetValue("hpVal", out string hpVal);
-
-                    var headerParts = new Dictionary<string, string>(StringComparer.Ordinal)
-                    {
-                        { "Token", token },
-                        { "Hpkey", hpKey ?? string.Empty },
-                        { "Hpval", hpVal ?? string.Empty }
-                    };
-
+                    // Re-check cache after acquiring single-flight fetch lock so concurrent workers reuse the fresh token
                     lock (AuthTokenSync)
                     {
-                        CachedAuthToken = token;
-                        CachedAuthTokenExpiry = DateTime.UtcNow.AddMinutes(5);
-                        CachedAuthEndpoint = apiEndpoint;
-                        CachedAuthHeaderParts = headerParts;
+                        if (!string.IsNullOrEmpty(CachedAuthToken)
+                            && DateTime.UtcNow < CachedAuthTokenExpiry
+                            && CachedAuthHeaderParts != null
+                            && string.Equals(CachedAuthEndpoint ?? string.Empty, apiEndpoint ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return new Dictionary<string, string>(CachedAuthHeaderParts, StringComparer.Ordinal);
+                        }
+
+                        if (DateTime.UtcNow < AuthInitBackoffUntil)
+                        {
+                            return null;
+                        }
                     }
 
-                    if (headerParts != null)
+                    string url = $"{UrlBase}{apiEndpoint}/init?t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+                    string response = null;
+                    string diagContentType = string.Empty;
+                    string diagEncoding = string.Empty;
+                    string diagFinalUri = url;
+                    try
                     {
-                        try { Common.LogDebug($"HLTB auth cache store endpoint='{apiEndpoint}' ttlSec=90 hasHp={(string.IsNullOrEmpty(hpKey) ? 0 : 1)}"); } catch { }
-                        PersistSearchApiEndpoint(apiEndpoint);
-                        return headerParts;
+                        using (var cts = new CancellationTokenSource(ScriptDownloadTimeoutMs))
+                        using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                        {
+                            await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
+                            using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
+                            {
+                                diagContentType = resp.Content?.Headers?.ContentType?.ToString() ?? string.Empty;
+                                diagEncoding = resp.Content?.Headers?.ContentEncoding != null ? string.Join(",", resp.Content.Headers.ContentEncoding) : string.Empty;
+                                diagFinalUri = resp.RequestMessage?.RequestUri?.ToString() ?? url;
+
+                                if (!resp.IsSuccessStatusCode)
+                                {
+                                    try { Logger.Warn($"HLTB search: auth init HTTP {(int)resp.StatusCode} for endpoint='{apiEndpoint}' url={diagFinalUri}"); } catch { }
+                                    RecordAuthInitFailure();
+                                    return null;
+                                }
+
+                                response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    catch (TaskCanceledException)
+                    {
+                        try { Logger.Warn($"HLTB search: auth init timeout ({ScriptDownloadTimeoutMs}ms) for endpoint='{apiEndpoint}' url={url}"); } catch { }
+                        RecordAuthInitFailure();
+                        return null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                        RecordAuthInitFailure();
+                        return null;
                     }
 
-                    try { Logger.Warn($"HLTB search: auth init missing hpKey/hpVal for endpoint='{apiEndpoint}'"); } catch { }
+                    if (string.IsNullOrWhiteSpace(response) || !response.TrimStart().StartsWith("{"))
+                    {
+                        string snippet = string.IsNullOrEmpty(response)
+                            ? "<empty>"
+                            : response.Substring(0, Math.Min(160, response.Length)).Replace("\r", " ").Replace("\n", " ");
+                        try { Logger.Warn($"HLTB search: auth init returned non-JSON for endpoint='{apiEndpoint}' ct='{diagContentType}' enc='{diagEncoding}' uri='{diagFinalUri}' len={(response?.Length ?? 0)} body='{snippet}'"); } catch { }
+                        RecordAuthInitFailure();
+                        return null;
+                    }
+
+                    var data = Serialization.FromJson<Dictionary<string, string>>(response);
+                    if (data != null && data.TryGetValue("token", out string token) && !string.IsNullOrWhiteSpace(token))
+                    {
+                        data.TryGetValue("hpKey", out string hpKey);
+                        data.TryGetValue("hpVal", out string hpVal);
+
+                        var headerParts = new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            { "Token", token },
+                            { "Hpkey", hpKey ?? string.Empty },
+                            { "Hpval", hpVal ?? string.Empty }
+                        };
+
+                        lock (AuthTokenSync)
+                        {
+                            CachedAuthToken = token;
+                            CachedAuthTokenExpiry = DateTime.UtcNow.AddMinutes(5);
+                            CachedAuthEndpoint = apiEndpoint;
+                            CachedAuthHeaderParts = headerParts;
+                            ConsecutiveAuthInitFailures = 0;
+                            AuthInitBackoffUntil = DateTime.MinValue;
+                        }
+
+                        try { Common.LogDebug($"HLTB auth cache store endpoint='{apiEndpoint}' ttlSec=300 hasHp={(string.IsNullOrEmpty(hpKey) ? 0 : 1)}"); } catch { }
+                        PersistSearchApiEndpoint(apiEndpoint);
+                        return new Dictionary<string, string>(headerParts, StringComparer.Ordinal);
+                    }
+                    else
+                    {
+                        try { Logger.Warn($"HLTB search: auth init response missing token for endpoint='{apiEndpoint}'"); } catch { }
+                        RecordAuthInitFailure();
+                    }
                 }
-                else
+                finally
                 {
-                    try { Logger.Warn($"HLTB search: auth init response missing token for endpoint='{apiEndpoint}'"); } catch { }
+                    _authTokenFetchLock.Release();
                 }
             }
             catch (Exception ex)
@@ -1802,6 +1842,20 @@ namespace HowLongToBeat.Services
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
             }
             return null;
+        }
+
+        private void RecordAuthInitFailure()
+        {
+            lock (AuthTokenSync)
+            {
+                ConsecutiveAuthInitFailures++;
+                if (ConsecutiveAuthInitFailures >= 3)
+                {
+                    int backoffSec = Math.Min(30, 5 * ConsecutiveAuthInitFailures);
+                    AuthInitBackoffUntil = DateTime.UtcNow.AddSeconds(backoffSec);
+                    try { Logger.Warn($"HLTB search: pausing auth init for {backoffSec}s after {ConsecutiveAuthInitFailures} consecutive failures"); } catch { }
+                }
+            }
         }
 
 
@@ -1986,7 +2040,7 @@ namespace HowLongToBeat.Services
 
             try
             {
-                if (!string.IsNullOrEmpty(normalized) && !normalized.Equals(name, StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(normalized) && !normalized.Equals(name, StringComparison.OrdinalIgnoreCase))
                 {
                     var t1 = Search(name, platform);
                     var t2 = Search(normalized, platform);
@@ -2136,11 +2190,11 @@ namespace HowLongToBeat.Services
                     return cachedResult;
                 }
 
+                // User-Agent and Referer are already set on httpClient.DefaultRequestHeaders
+                // and MUST match the exact User-Agent used during /init (HLTB binds x-auth-token to UA).
                 List<HttpHeader> httpHeaders = new List<HttpHeader>
                 {
-                    new HttpHeader { Key = "User-Agent", Value = Web.UserAgent },
-                    new HttpHeader { Key = "Origin", Value = UrlBase },
-                    new HttpHeader { Key = "Referer", Value = UrlBase }
+                    new HttpHeader { Key = "Origin", Value = UrlBase }
                 };
 
                 SearchParam searchParam = new SearchParam
