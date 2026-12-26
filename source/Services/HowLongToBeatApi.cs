@@ -2932,6 +2932,7 @@ namespace HowLongToBeat.Services
                                     IsConnected = UserId != 0;
                                     Logger.Info($"HLTB Auth: post-login userId={UserId}");
                                     Common.LogDebug($"HLTB Auth: post-login IsConnected={IsConnected} UserLogin='{UserLogin}'");
+                                    try { LoginCompleted?.Invoke(this, EventArgs.Empty); } catch { }
                                 }
                                 catch (Exception ex)
                                 {

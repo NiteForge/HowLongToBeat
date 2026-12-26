@@ -151,14 +151,21 @@ namespace HowLongToBeat
 
         private void HowLongToBeatApi_PropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
+            if (e.PropertyName != nameof(HowLongToBeatApi.IsConnected) &&
+                e.PropertyName != nameof(HowLongToBeatApi.UserLogin) &&
+                !string.IsNullOrEmpty(e.PropertyName))
+            {
+                return;
+            }
+
             try
             {
-                Application.Current?.Dispatcher?.Invoke(() =>
+                Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
                 {
                     HowLongToBeatApi api = PluginDatabase?.HowLongToBeatApi;
                     bool isLoggedIn = api != null && api.IsConnected == true;
                     UpdateAuthUi(isLoggedIn);
-                });
+                }));
             }
             catch (Exception ex)
             {
@@ -258,6 +265,7 @@ namespace HowLongToBeat
         private void ExecuteAuthenticate()
         {
             IsUserLoginVisible = false;
+            SubscribeAuthEvents();
             try
             {
                 Logger.Info("HLTB Auth UI: Login button clicked");
@@ -269,6 +277,7 @@ namespace HowLongToBeat
             try
             {
                 PluginDatabase.HowLongToBeatApi.Login();
+                TaskHelpers.FireAndForget(RefreshAuthStateAsync(), "SettingsViewModel-PostLoginRefresh", Logger);
             }
             catch (Exception ex)
             {
