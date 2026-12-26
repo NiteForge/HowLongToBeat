@@ -483,8 +483,9 @@ namespace HowLongToBeat.Services
         private Task monitorTask;
         private readonly object monitorSync = new object();
         private bool _disposed = false;
-        private const double DefaultHttpRateTokensPerSecond = 2d;
-        private const int DefaultHttpRateBurstCapacity = 3;
+        private const double DefaultHttpRateTokensPerSecond = 6d;
+        private const int DefaultHttpRateBurstCapacity = 10;
+        private const string ModernChromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 
         #region Urls
@@ -568,9 +569,9 @@ namespace HowLongToBeat.Services
                 {
                     Timeout = System.Threading.Timeout.InfiniteTimeSpan
                 };
-                httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", Web.UserAgent);
-                try { httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Referer", UrlBase); } catch { }
-                try { httpClient.DefaultRequestHeaders.Add("accept", "application/json, text/javascript, */*; q=0.01"); } catch { }
+                httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", ModernChromeUserAgent);
+                try { httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Referer", UrlBase + "/"); } catch { }
+                try { httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/plain, */*"); } catch { }
                 httpRateLimiter = new AsyncTokenBucketRateLimiter(DefaultHttpRateTokensPerSecond, DefaultHttpRateBurstCapacity);
                 try
                 {
@@ -1731,8 +1732,6 @@ namespace HowLongToBeat.Services
                     using (var cts = new CancellationTokenSource(ScriptDownloadTimeoutMs))
                     using (var request = new HttpRequestMessage(HttpMethod.Get, url))
                     {
-                        try { request.Headers.Add("Referer", UrlBase); } catch { }
-
                         await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
                         using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
                         {
@@ -1757,6 +1756,12 @@ namespace HowLongToBeat.Services
                     return null;
                 }
 
+                if (string.IsNullOrWhiteSpace(response) || !response.TrimStart().StartsWith("{"))
+                {
+                    try { Logger.Warn($"HLTB search: auth init returned non-JSON for endpoint='{apiEndpoint}'"); } catch { }
+                    return null;
+                }
+
                 var data = Serialization.FromJson<Dictionary<string, string>>(response);
                 if (data != null && data.TryGetValue("token", out string token) && !string.IsNullOrWhiteSpace(token))
                 {
@@ -1773,7 +1778,7 @@ namespace HowLongToBeat.Services
                     lock (AuthTokenSync)
                     {
                         CachedAuthToken = token;
-                        CachedAuthTokenExpiry = DateTime.UtcNow.AddSeconds(90);
+                        CachedAuthTokenExpiry = DateTime.UtcNow.AddMinutes(5);
                         CachedAuthEndpoint = apiEndpoint;
                         CachedAuthHeaderParts = headerParts;
                     }
