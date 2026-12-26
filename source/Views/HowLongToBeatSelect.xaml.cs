@@ -69,12 +69,14 @@ namespace HowLongToBeat.Views
 
             if (data == null)
             {
-                _ = Task.Run(() =>
+                _ = Task.Delay(300).ContinueWith(_ =>
                 {
-                    Thread.Sleep(300);
-                    Application.Current?.Dispatcher?.Invoke(new Action(() =>
+                    Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
                     {
-                        SearchData();
+                        if (IsLoaded)
+                        {
+                            SearchData();
+                        }
                     }));
                 });
             }
